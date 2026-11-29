@@ -6,7 +6,9 @@ body:
   attributes:
     value: |
       **PLEASE READ BEFORE SUBMITTING**
-      This project is an Xposed port of ReVanced ([revanced.app](https://revanced.app)). Features that do not exist in the official ReVanced will not be accepted. Some apps are not patchable on their latest versions due to technical limitations.
+
+      [Open a pull request](https://github.com/TigerSpirit217/ReVancedXposed_Spotify/compare) with your proposed change.
+      Feature-request issues will be closed immediately as **Not Planned**, regardless of whether the feature is ultimately added.
 - type: textarea
   attributes:
     label: Describe the feature you'd like
