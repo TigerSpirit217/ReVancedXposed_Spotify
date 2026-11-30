@@ -99,20 +99,20 @@ class SharedPrefCache(app: Application) : DexKitCacheBridge.Cache {
         map.clear()
     }
 
-    override fun get(key: String, default: String?): String? = map.getOrDefault(key, default)
+    override fun getString(key: String, default: String?): String? = map.getOrDefault(key, default)
 
     override fun getAllKeys(): Collection<String> = map.keys
 
-    override fun getList(
+    override fun getStringList(
         key: String, default: List<String>?
     ): List<String>? =
         map.getOrDefault(key, null)?.takeIf(String::isNotBlank)?.split('|') ?: default
 
-    override fun put(key: String, value: String) {
+    override fun putString(key: String, value: String) {
         map[key] = value
     }
 
-    override fun putList(key: String, value: List<String>) {
+    override fun putStringList(key: String, value: List<String>) {
         map[key] = value.joinToString("|")
     }
 
@@ -166,7 +166,7 @@ abstract class BaseHook(private val app: Application, val lpparam: LoadPackagePa
         // also no cache if is DEBUG
 
         val id = "${packageInfo.lastUpdateTime}-$moduleRel"
-        val cachedId = cache.get("id", null)
+        val cachedId = cache.getString("id", null)
         val isCached = cachedId.equals(id) && !DEBUG
 
         Logger.printInfo { "cache ID : $id" }
@@ -175,7 +175,7 @@ abstract class BaseHook(private val app: Application, val lpparam: LoadPackagePa
 
         if (!isCached) {
             cache.clearAll()
-            cache.put("id", id)
+            cache.putString("id", id)
         }
     }
 

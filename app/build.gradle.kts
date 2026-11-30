@@ -4,7 +4,6 @@ import java.util.Random
 
 plugins {
     alias(libs.plugins.android.application)
-    //alias(libs.plugins.jetbrains.kotlin.android)
     alias(libs.plugins.jetbrains.kotlin.plugin.serialization)
     alias(libs.plugins.jetbrains.kotlin.plugin.compose)
 }
@@ -44,8 +43,16 @@ private fun genPackageName(seed: Long): String {
 
 android {
     namespace = "io.github.chsbuffer.revancedxposed"
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
+        minSdk = 27
+        targetSdk = 37
         if (isGitHubActions) {
             val seed = providers.gradleProperty("PACKAGE_NAME_SEED").orNull?.toLongOrNull()
                 ?: error("GitHub Actions requires a numeric PACKAGE_NAME_SEED")
@@ -126,12 +133,14 @@ kotlin {
 }
 tasks.withType<Test> {
     useJUnitPlatform()
+    // Upstream publishes the Android AAR in Maven Central and builds desktop JNI separately.
+    systemProperty("java.library.path", layout.projectDirectory.dir("src/test/jniLibs").asFile.absolutePath)
 }
 
 dependencies {
-//    implementation(libs.dexkit)
-    implementation(":dexkit-android@aar")
-    implementation(libs.flatbuffers.java) // dexkit dependency
+    implementation(platform(libs.kotlin.bom))
+    implementation(libs.dexkit)
+    implementation(libs.flatbuffers.java)
     implementation(libs.annotation)
     implementation(libs.kotlinx.serialization.protobuf)
     implementation(libs.material)
@@ -143,8 +152,10 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     
-    testImplementation(kotlin("test-junit5"))
+    testImplementation(platform(libs.junit.bom))
+    testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter.params)
+    testRuntimeOnly(libs.junit.platform.launcher)
     testImplementation(libs.jadx.core)
     testImplementation(libs.slf4j.simple)
     compileOnly(libs.libxposed)
