@@ -222,15 +222,16 @@ internal fun parseTtml(ttml: String): List<LyricLine> {
     return lines.distinct().sortedBy { it.startMs }
 }
 
-private fun timedMillis(value: String): Long? {
+internal fun timedMillis(value: String): Long? {
     val milliseconds = when {
         value.endsWith("ms") -> value.removeSuffix("ms").toDoubleOrNull()
         value.endsWith("s") -> value.removeSuffix("s").toDoubleOrNull()?.times(1_000)
         else -> {
             val fields = value.split(':')
-            if (fields.size !in 2..3) return null
+            // Better Lyrics omits the minute field for timestamps under one minute.
+            if (fields.size > 3) return null
             val seconds = fields.last().toDoubleOrNull() ?: return null
-            val minutes = fields[fields.size - 2].toIntOrNull() ?: return null
+            val minutes = if (fields.size >= 2) fields[fields.size - 2].toIntOrNull() ?: return null else 0
             val hours = if (fields.size == 3) fields[0].toIntOrNull() ?: return null else 0
             (hours * 3_600.0 + minutes * 60.0 + seconds) * 1_000
         }
