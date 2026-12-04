@@ -40,11 +40,15 @@ fun SpotifyHook.ExternalLyrics() {
             param.result = bridge.withFallback(request, codec, trackId)
         }
     }
+    val localLyrics = runCatching { installLocalLyrics(bridge, codecs) }.getOrDefault(false)
     availability.hookMethod {
         after { param ->
             if (param.throwable != null) return@after
             val track = param.args[0] ?: return@after
-            if (bridge.rememberContextTrack(track) != null && param.result == false) param.result = true
+            val remembered = bridge.rememberContextTrack(track) ?: return@after
+            if ((localLyrics || !remembered.id.startsWith(LOCAL_TRACK_URI_PREFIX)) && param.result == false) {
+                param.result = true
+            }
         }
     }
     MediaSession::class.java.getMethod("setMetadata", MediaMetadata::class.java).hookMethod {
@@ -53,11 +57,10 @@ fun SpotifyHook.ExternalLyrics() {
             bridge.rememberMediaMetadata(metadata)
         }
     }
-    installLyricsCard(bridge)
+    installLyricsCard(bridge, localLyrics, invocation)
 }
 
 internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) {
-    private val trackId = Regex("[A-Za-z0-9]{22}")
     private val tracks = LruCache<String, LyricTrack>(24)
     private val lookup = LyricLookup(
         ThreadPoolExecutor(
@@ -83,26 +86,25 @@ internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) 
     private val tryOnError = emitter.getMethod("tryOnError", Throwable::class.java)
 
     fun rememberContextTrack(track: Any): LyricTrack? {
-        val id = track.callMethod("uri")?.toString()?.removePrefix("spotify:track:") ?: return null
-        if (!trackId.matches(id)) return null
-        val metadata = track.callMethod("metadata") as? Map<*, *> ?: return null
-        val title = (metadata["title"] as? String)?.takeIf(String::isNotBlank)
-        val artist = (metadata["artist_name"] as? String)?.takeIf(String::isNotBlank)
-        if (title == null || artist == null) return tracks.get(id)
-        val album = (metadata["album_title"] as? String)?.takeIf(String::isNotBlank)
-        val duration = metadata["duration"]?.toString()?.toLongOrNull()?.takeIf { it > 0 }
-        return remember(LyricTrack(id, title, artist, album, duration))
+        val uri = track.callMethod("uri") as? String ?: return null
+        val metadata = track.callMethod("metadata") as? Map<*, *>
+        val parsed = lyricTrackForUri(
+            uri, metadata?.get("title") as? String, metadata?.get("artist_name") as? String,
+            metadata?.get("album_title") as? String, metadata?.get("duration")?.toString()?.toLongOrNull()
+        )
+        return parsed?.let(::remember) ?: lyricTrackId(uri)?.let(tracks::get)
     }
 
     fun rememberMediaMetadata(metadata: MediaMetadata) {
-        val id = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.removePrefix("spotify:track:") ?: return
-        if (!trackId.matches(id)) return
-        val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf(String::isNotBlank) ?: return
-        val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf(String::isNotBlank) ?: return
-        val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.takeIf(String::isNotBlank)
-        val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).takeIf { it > 0 }
-        remember(LyricTrack(id, title, artist, album, duration))
+        val uri = metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID) ?: return
+        lyricTrackForUri(
+            uri, metadata.getString(MediaMetadata.METADATA_KEY_TITLE), metadata.getString(MediaMetadata.METADATA_KEY_ARTIST),
+            metadata.getString(MediaMetadata.METADATA_KEY_ALBUM), metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
+        )?.let(::remember)
     }
+
+    fun localTrack(uri: String): LyricTrack? =
+        tracks.get(uri) ?: lyricTrackForUri(uri, null, null, null, null)
 
     @Synchronized
     private fun remember(track: LyricTrack): LyricTrack {
@@ -116,8 +118,8 @@ internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) 
     }
 
     fun withFallback(request: Any, codec: SpotifyLyricsResponse, trackUri: String): Any {
-        val id = trackUri.removePrefix("spotify:track:")
-        if (!trackId.matches(id)) return request
+        val id = lyricTrackId(trackUri) ?: return request
+        if (id.startsWith(LOCAL_TRACK_URI_PREFIX)) return request
 
         val resumeOnMissing = singleCallback(function, "apply") { cause ->
             val failure = cause as Throwable
@@ -136,6 +138,8 @@ internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) 
         checkNotNull(flatMap.invoke(request, singleCallback(function, "apply", mapper)))
 
     fun singleOf(value: Any): Any = checkNotNull(just.invoke(null, value))
+
+    fun failedSingle(failure: Throwable): Any = checkNotNull(error.invoke(null, failure))
 
     fun afterLookup(track: LyricTrack, result: (FoundLyrics?) -> Any): Any {
         val subscribe = singleCallback(onSubscribe, "subscribe") { callback ->

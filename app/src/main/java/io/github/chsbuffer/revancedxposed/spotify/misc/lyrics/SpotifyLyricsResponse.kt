@@ -6,7 +6,7 @@ internal const val LYRICS_V2 = "com.spotify.lyrics.serviceretrofit.proto.ColorLy
 internal const val LYRICS_V3 = "com.spotify.lyrics.serviceretrofit.proto.v3.LyricsWrapperResponse"
 private const val CHINESE_LANGUAGE = "zh"
 
-internal class SpotifyLyricsResponse(private val responseClass: Class<*>) {
+internal class SpotifyLyricsResponse(val responseClass: Class<*>) {
     private val v3 = responseClass.name == LYRICS_V3
     private val lyricsClass = responseClass.getDeclaredField("lyrics_").type
     private val lineClass = responseClass.classLoader!!.loadClass(lyricsClass.name + "\$LyricsLine")

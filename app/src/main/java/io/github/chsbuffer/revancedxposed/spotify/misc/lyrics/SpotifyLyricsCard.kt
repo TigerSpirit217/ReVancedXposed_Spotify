@@ -3,12 +3,14 @@ package io.github.chsbuffer.revancedxposed.spotify.misc.lyrics
 import io.github.chsbuffer.revancedxposed.callMethod
 import io.github.chsbuffer.revancedxposed.hookMethod
 import io.github.chsbuffer.revancedxposed.spotify.SpotifyHook
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
-internal fun SpotifyHook.installLyricsCard(bridge: ExternalLyricsBridge) {
+internal fun SpotifyHook.installLyricsCard(bridge: ExternalLyricsBridge, localLyrics: Boolean, retrofitInvocation: Method) {
     val card = runCatching { SpotifyLyricsCard(classLoader) }.getOrNull() ?: return
     val transform = ::lyricsScrollTransformFingerprint.memberOrNull
     if (transform != null) {
+        if (localLyrics) runCatching { allowLocalLyricsCards(bridge, card, retrofitInvocation) }
         transform.hookMethod {
             before { param ->
                 val source = param.args[0] ?: return@before
@@ -20,6 +22,9 @@ internal fun SpotifyHook.installLyricsCard(bridge: ExternalLyricsBridge) {
                             return@runCatching bridge.singleOf(pair)
                         }
                         val track = bridge.rememberContextTrack(layout.track) ?: return@runCatching bridge.singleOf(pair)
+                        if (!localLyrics && track.id.startsWith(LOCAL_TRACK_URI_PREFIX)) {
+                            return@runCatching bridge.singleOf(pair)
+                        }
                         bridge.afterLookup(track) { lyrics ->
                             if (lyrics != null || layout.hasSpotifyLyrics) layout.withLyricsSection() else pair
                         }
@@ -35,10 +40,38 @@ internal fun SpotifyHook.installLyricsCard(bridge: ExternalLyricsBridge) {
         before { param ->
             val pair = param.args[0] ?: return@before
             val layout = card.layout(pair) ?: return@before
-            if (!layout.hasLyricsSection && bridge.rememberContextTrack(layout.track) != null) {
+            val track = bridge.rememberContextTrack(layout.track) ?: return@before
+            if (!layout.hasLyricsSection && !track.id.startsWith(LOCAL_TRACK_URI_PREFIX)) {
                 param.args[0] = layout.withLyricsSection()
             }
         }
+    }
+}
+
+private fun SpotifyHook.allowLocalLyricsCards(
+    bridge: ExternalLyricsBridge,
+    card: SpotifyLyricsCard,
+    retrofitInvocation: Method
+) {
+    val exclusions = ::lyricsLocalScrollExclusionsFingerprint.field.apply { isAccessible = true }
+    val request = ::lyricsLocalScrollRequestFingerprint.method
+    val empty = card.emptyResponse()
+    retrofitInvocation.hookMethod {
+        before { param ->
+            if (param.args[1] != request) return@before
+            val uri = (param.args[2] as? Array<*>)?.firstOrNull() as? String ?: return@before
+            // Serve a blank layout locally so the file's URI stays out of Scrollsita requests.
+            if (uri.startsWith(LOCAL_TRACK_URI_PREFIX)) param.result = bridge.singleOf(empty)
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    val prefixes = exclusions.get(null) as List<String>
+    val local = prefixes.indexOf(LOCAL_TRACK_URI_PREFIX)
+    if (local == -1) return
+    val allowed = prefixes.filterNot { it == LOCAL_TRACK_URI_PREFIX }
+    runCatching { exclusions.set(null, allowed) }.getOrElse {
+        // Spotify also uses fixed-size lists backed by an array for these prefixes.
+        (prefixes as MutableList<String>)[local] = allowed.first()
     }
 }
 
@@ -56,6 +89,8 @@ private class SpotifyLyricsCard(loader: ClassLoader) {
     private val entityUriNumber = lyricsClass.fieldNumber("ENTITY_URI")
     private val toByteArray = responseClass.getMethod("toByteArray")
     private val proto = SpotifyProto(responseClass)
+
+    fun emptyResponse(): Any = proto.parse(ProtoMessage())
 
     fun layout(pair: Any): Layout? {
         val fields = pair.javaClass.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
