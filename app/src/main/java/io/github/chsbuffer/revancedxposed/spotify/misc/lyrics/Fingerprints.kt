@@ -40,6 +40,19 @@ internal val lyricsScrollMapperFingerprint = findMethodDirect {
     }.single()
 }
 
+internal val lyricsScrollTransformFingerprint = findMethodDirect {
+    val mapper = lyricsScrollMapperFingerprint(this)
+    val single = "io.reactivex.rxjava3.core.Single"
+    checkNotNull(mapper.declaredClass).methods.asSequence()
+        .filter { it.name == "<init>" }
+        .flatMap { it.callers.asSequence() }
+        .distinctBy { it.descriptor }
+        .single { method ->
+            method.returnTypeName == single && method.paramTypeNames == listOf(single) &&
+                method.invokes.any { it.className == single && it.name == "flatMap" }
+        }
+}
+
 val trackLyricsAvailabilityFingerprint = findMethodDirect {
     findMethod {
         matcher {

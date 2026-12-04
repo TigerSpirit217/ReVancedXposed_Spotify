@@ -5,13 +5,39 @@ import io.github.chsbuffer.revancedxposed.hookMethod
 import io.github.chsbuffer.revancedxposed.spotify.SpotifyHook
 import java.lang.reflect.Modifier
 
-internal fun SpotifyHook.installLyricsCard(rememberTrack: (Any) -> Boolean) {
-    val mapper = ::lyricsScrollMapperFingerprint.memberOrNull ?: return
+internal fun SpotifyHook.installLyricsCard(bridge: ExternalLyricsBridge) {
     val card = runCatching { SpotifyLyricsCard(classLoader) }.getOrNull() ?: return
+    val transform = ::lyricsScrollTransformFingerprint.memberOrNull
+    if (transform != null) {
+        transform.hookMethod {
+            before { param ->
+                val source = param.args[0] ?: return@before
+                // Gate the input before Spotify starts the section mappers and their timeouts.
+                param.args[0] = bridge.flatMapSingle(source) { pair ->
+                    runCatching {
+                        val layout = card.layout(pair) ?: return@runCatching bridge.singleOf(pair)
+                        if (layout.hasLyricsSection && layout.hasSpotifyLyrics) {
+                            return@runCatching bridge.singleOf(pair)
+                        }
+                        val track = bridge.rememberContextTrack(layout.track) ?: return@runCatching bridge.singleOf(pair)
+                        bridge.afterLookup(track) { lyrics ->
+                            if (lyrics != null || layout.hasSpotifyLyrics) layout.withLyricsSection() else pair
+                        }
+                    }.getOrElse { bridge.singleOf(pair) }
+                }
+            }
+        }
+        return
+    }
+
+    val mapper = ::lyricsScrollMapperFingerprint.memberOrNull ?: return
     mapper.hookMethod {
         before { param ->
             val pair = param.args[0] ?: return@before
-            card.addSection(pair, rememberTrack)?.let { param.args[0] = it }
+            val layout = card.layout(pair) ?: return@before
+            if (!layout.hasLyricsSection && bridge.rememberContextTrack(layout.track) != null) {
+                param.args[0] = layout.withLyricsSection()
+            }
         }
     }
 }
@@ -31,30 +57,44 @@ private class SpotifyLyricsCard(loader: ClassLoader) {
     private val toByteArray = responseClass.getMethod("toByteArray")
     private val proto = SpotifyProto(responseClass)
 
-    fun addSection(pair: Any, rememberTrack: (Any) -> Boolean): Any? {
-        val pairClass = pair.javaClass
-        val fields = pairClass.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
+    fun layout(pair: Any): Layout? {
+        val fields = pair.javaClass.declaredFields.filterNot { Modifier.isStatic(it.modifiers) }
         if (fields.size != 2 || fields.any { it.type != Any::class.java }) return null
         val values = fields.map { it.apply { isAccessible = true }.get(pair) }
         val track = values.singleOrNull(trackClass::isInstance) ?: return null
         val response = values.singleOrNull(responseClass::isInstance) ?: return null
         val existingSections = structure.get(response)?.let { sections.get(it) as? List<*> }.orEmpty()
-        if (existingSections.any { sectionClass.isInstance(it) && sectionType.getInt(it) == lyricsNumber }) {
-            return null
+        val hasLyricsSection = existingSections.any {
+            sectionClass.isInstance(it) && sectionType.getInt(it) == lyricsNumber
         }
-        if (!rememberTrack(track)) return null
-        val uri = track.callMethod("uri") as? String ?: return null
-        val payload = ProtoMessage().apply {
-            message(structureNumber, ProtoMessage().apply {
-                message(sectionsNumber, ProtoMessage().apply {
-                    message(lyricsNumber, ProtoMessage().apply { text(entityUriNumber, uri) })
-                })
-            })
-            // Protobuf merges the two structure fields and puts the added section first.
-            write(toByteArray.invoke(response) as ByteArray)
+        val metadata = track.callMethod("metadata") as? Map<*, *>
+        val hasSpotifyLyrics = (metadata?.get("has_lyrics") as? String).toBoolean()
+        return Layout(pair, track, response, hasLyricsSection, hasSpotifyLyrics)
+    }
+
+    inner class Layout(
+        private val pair: Any,
+        val track: Any,
+        private val response: Any,
+        val hasLyricsSection: Boolean,
+        val hasSpotifyLyrics: Boolean
+    ) {
+        fun withLyricsSection(): Any {
+            if (hasLyricsSection) return pair
+            return runCatching {
+                val uri = track.callMethod("uri") as? String ?: return pair
+                val payload = ProtoMessage().apply {
+                    message(structureNumber, ProtoMessage().apply {
+                        message(sectionsNumber, ProtoMessage().apply {
+                            message(lyricsNumber, ProtoMessage().apply { text(entityUriNumber, uri) })
+                        })
+                    })
+                    // Protobuf merges the two structure fields and puts the added section first.
+                    write(toByteArray.invoke(response) as ByteArray)
+                }
+                pair.javaClass.getDeclaredConstructor(Any::class.java, Any::class.java)
+                    .apply { isAccessible = true }.newInstance(track, proto.parse(payload))
+            }.getOrDefault(pair)
         }
-        val withLyrics = proto.parse(payload)
-        return pairClass.getDeclaredConstructor(Any::class.java, Any::class.java)
-            .apply { isAccessible = true }.newInstance(track, withLyrics)
     }
 }

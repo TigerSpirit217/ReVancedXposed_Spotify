@@ -10,7 +10,6 @@ import java.lang.reflect.Method
 import java.lang.reflect.ParameterizedType
 import java.lang.reflect.Proxy
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -45,7 +44,7 @@ fun SpotifyHook.ExternalLyrics() {
         after { param ->
             if (param.throwable != null) return@after
             val track = param.args[0] ?: return@after
-            if (bridge.rememberContextTrack(track) && param.result == false) param.result = true
+            if (bridge.rememberContextTrack(track) != null && param.result == false) param.result = true
         }
     }
     MediaSession::class.java.getMethod("setMetadata", MediaMetadata::class.java).hookMethod {
@@ -54,16 +53,20 @@ fun SpotifyHook.ExternalLyrics() {
             bridge.rememberMediaMetadata(metadata)
         }
     }
-    installLyricsCard(bridge::rememberContextTrack)
+    installLyricsCard(bridge)
 }
 
-private class ExternalLyricsBridge(loader: ClassLoader, private val sources: LyricSources) {
+internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) {
     private val trackId = Regex("[A-Za-z0-9]{22}")
     private val tracks = LruCache<String, LyricTrack>(24)
-    private val io = ThreadPoolExecutor(
-        2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(12),
-        { task -> Thread(task, "ReVancedXposed-Lyrics").apply { isDaemon = true } }
-    ).apply { allowCoreThreadTimeOut(true) }
+    private val lookup = LyricLookup(
+        ThreadPoolExecutor(
+            2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(12),
+            { task -> Thread(task, "ReVancedXposed-Lyrics").apply { isDaemon = true } }
+        ).apply { allowCoreThreadTimeOut(true) },
+        sources::cached,
+        sources::find
+    )
 
     private val function = loader.loadClass("io.reactivex.rxjava3.functions.Function")
     private val single = loader.loadClass("io.reactivex.rxjava3.core.Single")
@@ -73,21 +76,22 @@ private class ExternalLyricsBridge(loader: ClassLoader, private val sources: Lyr
     private val create = single.getMethod("create", onSubscribe)
     private val error = single.getMethod("error", Throwable::class.java)
     private val resume = single.getMethod("onErrorResumeNext", function)
+    private val flatMap by lazy { single.getMethod("flatMap", function) }
+    private val just by lazy { single.getMethod("just", Any::class.java) }
     private val isDisposed = emitter.getMethod("isDisposed")
     private val onSuccess = emitter.getMethod("onSuccess", Any::class.java)
     private val tryOnError = emitter.getMethod("tryOnError", Throwable::class.java)
 
-    fun rememberContextTrack(track: Any): Boolean {
-        val id = track.callMethod("uri")?.toString()?.removePrefix("spotify:track:") ?: return false
-        if (!trackId.matches(id)) return false
-        val metadata = track.callMethod("metadata") as? Map<*, *> ?: return false
+    fun rememberContextTrack(track: Any): LyricTrack? {
+        val id = track.callMethod("uri")?.toString()?.removePrefix("spotify:track:") ?: return null
+        if (!trackId.matches(id)) return null
+        val metadata = track.callMethod("metadata") as? Map<*, *> ?: return null
         val title = (metadata["title"] as? String)?.takeIf(String::isNotBlank)
         val artist = (metadata["artist_name"] as? String)?.takeIf(String::isNotBlank)
-        if (title == null || artist == null) return tracks.get(id) != null
+        if (title == null || artist == null) return tracks.get(id)
         val album = (metadata["album_title"] as? String)?.takeIf(String::isNotBlank)
         val duration = metadata["duration"]?.toString()?.toLongOrNull()?.takeIf { it > 0 }
-        remember(LyricTrack(id, title, artist, album, duration))
-        return true
+        return remember(LyricTrack(id, title, artist, album, duration))
     }
 
     fun rememberMediaMetadata(metadata: MediaMetadata) {
@@ -101,12 +105,14 @@ private class ExternalLyricsBridge(loader: ClassLoader, private val sources: Lyr
     }
 
     @Synchronized
-    private fun remember(track: LyricTrack) {
+    private fun remember(track: LyricTrack): LyricTrack {
         val old = tracks.get(track.id)
-        tracks.put(track.id, track.copy(
+        val merged = track.copy(
             album = track.album ?: old?.album,
             durationMs = track.durationMs ?: old?.durationMs
-        ))
+        )
+        tracks.put(track.id, merged)
+        return merged
     }
 
     fun withFallback(request: Any, codec: SpotifyLyricsResponse, trackUri: String): Any {
@@ -118,23 +124,29 @@ private class ExternalLyricsBridge(loader: ClassLoader, private val sources: Lyr
             val track = tracks.get(id)
             val missing = httpError.isInstance(failure) &&
                 (failure.message == "HTTP 404" || failure.message?.startsWith("HTTP 404 ") == true)
-            if (missing && track != null) findLyrics(track, codec, failure) else error.invoke(null, failure)
+            if (missing && track != null) afterLookup(track) { lyrics ->
+                runCatching { lyrics?.let { codec.encode(it, track.durationMs) } }.getOrNull()
+                    ?: throw failure
+            } else error.invoke(null, failure)
         }
         return checkNotNull(resume.invoke(request, resumeOnMissing))
     }
 
-    private fun findLyrics(track: LyricTrack, codec: SpotifyLyricsResponse, originalError: Throwable): Any {
+    fun flatMapSingle(request: Any, mapper: (Any) -> Any): Any =
+        checkNotNull(flatMap.invoke(request, singleCallback(function, "apply", mapper)))
+
+    fun singleOf(value: Any): Any = checkNotNull(just.invoke(null, value))
+
+    fun afterLookup(track: LyricTrack, result: (FoundLyrics?) -> Any): Any {
         val subscribe = singleCallback(onSubscribe, "subscribe") { callback ->
-            try {
-                io.execute {
-                    if (isDisposed.invoke(callback) == true) return@execute
-                    val response = runCatching {
-                        sources.find(track)?.let { codec.encode(it, track.durationMs) }
-                    }.getOrNull()
-                    if (response != null) onSuccess.invoke(callback, response) else tryOnError.invoke(callback, originalError)
+            if (isDisposed.invoke(callback) != true) {
+                lookup.find(track).whenComplete { lyrics, _ ->
+                    if (isDisposed.invoke(callback) == true) return@whenComplete
+                    runCatching { result(lyrics) }.fold(
+                        onSuccess = { onSuccess.invoke(callback, it) },
+                        onFailure = { tryOnError.invoke(callback, it) }
+                    )
                 }
-            } catch (_: RejectedExecutionException) {
-                tryOnError.invoke(callback, originalError)
             }
             null
         }
