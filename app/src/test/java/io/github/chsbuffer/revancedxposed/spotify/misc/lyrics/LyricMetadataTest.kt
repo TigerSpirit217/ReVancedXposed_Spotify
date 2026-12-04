@@ -40,4 +40,18 @@ class LyricMetadataTest {
         assertEquals("刘宇宁、银河快递", metadata.deduplicateArtistCredit("刘宇宁、银河快递"))
         assertEquals("Earth, Wind & Fire", metadata.deduplicateArtistCredit("Earth, Wind & Fire"))
     }
+
+    @Test
+    fun retriesTraditionalMetadataWithoutChangingTrackIdentityOrDuration() {
+        val metadata = LyricMetadata { it.replace('愛', '爱').replace('發', '发').replace('黃', '黄') }
+        val spotify = LyricTrack("track-id", "愛河", "ZaZaZsu", "第一千夜", 197_000)
+        val playground = spotify.copy(title = "爱河")
+        assertEquals(playground, metadata.simplifiedQuery(spotify))
+        assertNull(metadata.simplifiedQuery(playground))
+        assertNull(metadata.simplifiedQuery(spotify.copy(title = "Song", album = null)))
+        assertEquals(
+            spotify.copy(title = "爱河", artist = "黄", album = "发"),
+            metadata.simplifiedQuery(spotify.copy(artist = "黃", album = "發"))
+        )
+    }
 }

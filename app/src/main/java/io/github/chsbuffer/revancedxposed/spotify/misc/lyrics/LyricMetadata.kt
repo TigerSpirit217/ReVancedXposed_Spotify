@@ -24,11 +24,20 @@ internal class LyricMetadata(private val simplifyChinese: (String) -> String) {
 
     fun key(value: String): String = normalizedText(value).filter(Char::isLetterOrDigit)
 
+    fun simplifiedQuery(track: LyricTrack): LyricTrack? =
+        track.copy(
+            title = simplifiedText(track.title),
+            artist = simplifiedText(track.artist),
+            album = track.album?.let(::simplifiedText)
+        ).takeIf { it != track }
+
     private fun normalizedText(value: String): String {
         val text = Normalizer.normalize(value, Normalizer.Form.NFKC)
-        val normalized = if (text.any(Char::isHan)) simplifyChinese(text) else text
-        return normalized.trim().lowercase(Locale.ROOT)
+        return simplifiedText(text).trim().lowercase(Locale.ROOT)
     }
+
+    private fun simplifiedText(value: String): String =
+        if (value.any(Char::isHan)) simplifyChinese(value) else value
 
     private fun splitArtistCredit(credit: String): List<String> =
         credit.split(artistSeparator).map(String::trim).filter(String::isNotEmpty)

@@ -69,7 +69,11 @@ internal class LyricSources(
         val attemptedSongs = mutableSetOf<Long>()
         for ((index, title) in titles.withIndex()) {
             val queryTrack = track.copy(title = title, artist = artist)
-            if (betterLyrics) runCatching { fromBetterLyrics(queryTrack) }.getOrNull()?.let { return it }
+            if (betterLyrics) {
+                runCatching {
+                    fromBetterLyrics(queryTrack) ?: metadata.simplifiedQuery(queryTrack)?.let(::fromBetterLyrics)
+                }.getOrNull()?.let { return it }
+            }
             if (!netEase) continue
 
             val songs = netEaseLookup { searchNetEase(queryTrack) }.orEmpty()
