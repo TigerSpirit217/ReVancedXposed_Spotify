@@ -14,6 +14,7 @@ import java.net.URI
 import kotlin.math.roundToLong
 
 private const val TAG = "ReVancedXposed-Lyrics"
+private const val NETEASE_LYRIC_ATTEMPTS = 2
 
 internal data class LyricTrack(
     val id: String,
@@ -76,10 +77,22 @@ internal class LyricSources(
             }
             if (!netEase) continue
 
+            val attemptsBefore = attemptedSongs.size
+            if (index > 0) {
+                // NetEase can return the clean title for the original query, even if it had a suffix.
+                val existing = netEaseLookup { netEaseMatcher.rank(previousSongs, queryTrack, retry = false) }
+                    ?.firstOrNull(attemptedSongs::add)
+                existing?.let(::fetchNetEaseLyrics)?.let { return it }
+            }
+
             val songs = netEaseLookup { searchNetEase(queryTrack) }.orEmpty()
             // The original query can rank a decorated title higher in NetEase's search.
-            netEaseLookup { fromNetEase(queryTrack, songs + previousSongs, index > 0, attemptedSongs) }
-                ?.let { return it }
+            val candidates = netEaseLookup { netEaseMatcher.rank(songs + previousSongs, queryTrack, retry = index > 0) }
+                .orEmpty()
+            if (candidates.isEmpty()) Log.d(TAG, "NetEase search returned no matching recording")
+            val remainingAttempts = NETEASE_LYRIC_ATTEMPTS - (attemptedSongs.size - attemptsBefore)
+            candidates.asSequence().filter(attemptedSongs::add).take(remainingAttempts)
+                .firstNotNullOfOrNull(::fetchNetEaseLyrics)?.let { return it }
             previousSongs = songs
         }
         return null
@@ -111,28 +124,18 @@ internal class LyricSources(
         return (0 until songs.length()).mapNotNull(songs::optJSONObject)
     }
 
-    private fun fromNetEase(
-        track: LyricTrack, songs: List<JSONObject>, retry: Boolean, attemptedSongs: MutableSet<Long>
-    ): FoundLyrics? {
-        val candidates = netEaseMatcher.rank(songs, track, retry)
-        if (candidates.isEmpty()) {
-            Log.d(TAG, "NetEase search returned no matching recording")
-        }
-        for (songId in candidates.asSequence().filter(attemptedSongs::add).take(2)) {
-            val lyrics = Uri.parse("https://music.163.com/api/song/lyric/v1").buildUpon()
-                .appendQueryParameter("id", songId.toString())
-                .appendQueryParameter("lv", "0")
-                .appendQueryParameter("tv", "0")
-                .build()
-            val response = netEaseLookup { getJson(lyrics) } ?: continue
-            val lines = parseLrc(response.optJSONObject("lrc")?.optString("lyric").orEmpty())
-            if (lines.isNotEmpty()) {
-                val translatedLines = parseLrc(response.optJSONObject("tlyric")?.optString("lyric").orEmpty())
-                val translation = netEaseChineseTranslation(lines, translatedLines)
-                return FoundLyrics("netease", "NetEase Cloud Music", lines, translation)
-            }
-        }
-        return null
+    private fun fetchNetEaseLyrics(songId: Long): FoundLyrics? = netEaseLookup {
+        val uri = Uri.parse("https://music.163.com/api/song/lyric/v1").buildUpon()
+            .appendQueryParameter("id", songId.toString())
+            .appendQueryParameter("lv", "0")
+            .appendQueryParameter("tv", "0")
+            .build()
+        val response = getJson(uri) ?: return@netEaseLookup null
+        val lines = parseLrc(response.optJSONObject("lrc")?.optString("lyric").orEmpty())
+        if (lines.isEmpty()) return@netEaseLookup null
+        val translatedLines = parseLrc(response.optJSONObject("tlyric")?.optString("lyric").orEmpty())
+        val translation = netEaseChineseTranslation(lines, translatedLines)
+        FoundLyrics("netease", "NetEase Cloud Music", lines, translation)
     }
 
     private fun getJson(uri: Uri): JSONObject? {
