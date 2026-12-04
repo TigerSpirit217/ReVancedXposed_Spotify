@@ -40,13 +40,13 @@ fun SpotifyHook.ExternalLyrics() {
             param.result = bridge.withFallback(request, codec, trackId)
         }
     }
-    val localLyrics = runCatching { installLocalLyrics(bridge, codecs) }.getOrDefault(false)
+    val localLyrics = runCatching { installLocalLyrics(bridge, codecs) }.getOrNull()
     availability.hookMethod {
         after { param ->
             if (param.throwable != null) return@after
             val track = param.args[0] ?: return@after
             val remembered = bridge.rememberContextTrack(track) ?: return@after
-            if ((localLyrics || !remembered.id.startsWith(LOCAL_TRACK_URI_PREFIX)) && param.result == false) {
+            if ((localLyrics != null || !remembered.id.startsWith(LOCAL_TRACK_URI_PREFIX)) && param.result == false) {
                 param.result = true
             }
         }
@@ -57,7 +57,8 @@ fun SpotifyHook.ExternalLyrics() {
             bridge.rememberMediaMetadata(metadata)
         }
     }
-    installLyricsCard(bridge, localLyrics, invocation)
+    if (localLyrics != null) installLocalLyricsCard(bridge, localLyrics)
+    installLyricsCard(bridge)
 }
 
 internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) {

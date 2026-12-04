@@ -8,36 +8,40 @@ import java.lang.reflect.Modifier
 internal fun SpotifyHook.installLocalLyrics(
     bridge: ExternalLyricsBridge,
     codecs: Map<Method, SpotifyLyricsResponse>
-): Boolean {
-    val converters = runCatching { ::lyricsResponseConvertersFingerprint.dexMethodList }.getOrNull()
-        ?.map { it.getMethodInstance(classLoader).apply { isAccessible = true } }
-        ?.associateBy { it.parameterTypes.single() } ?: return false
-    val requests = runCatching { ::lyricsLocalRequestMethodsFingerprint.dexMethodList }.getOrNull()
-        ?.map { it.getMethodInstance(classLoader) } ?: return false
+): LocalSpotifyLyricsModel? {
+    val converters = ::lyricsResponseConvertersFingerprint.dexMethodList
+        .map { it.getMethodInstance(classLoader).apply { isAccessible = true } }
+        .associateBy { it.parameterTypes.single() }
+    val requests = ::lyricsLocalRequestMethodsFingerprint.dexMethodList.map { it.getMethodInstance(classLoader) }
     val handlers = requests.mapNotNull { request ->
         val codec = codecs.entries.singleOrNull { (endpoint, _) ->
             request.declaringClass.declaredFields.any { it.type == endpoint.declaringClass }
         }?.value ?: return@mapNotNull null
         val converter = converters[codec.responseClass] ?: return@mapNotNull null
-        Triple(request, codec, converter)
+        request to LocalSpotifyLyricsModel(codec, converter)
     }
-    if (handlers.isEmpty() || !handlers.map { it.second }.containsAll(codecs.values)) return false
-    val notFound = runCatching { spotifyLyricsNotFound(classLoader) }.getOrNull() ?: return false
+    val models = handlers.map { it.second }
+    if (models.isEmpty() || !models.map { it.codec }.containsAll(codecs.values)) return null
+    val notFound = spotifyLyricsNotFound(classLoader)
 
-    for ((request, codec, converter) in handlers) {
+    for ((request, model) in handlers) {
         request.hookMethod {
             before { param ->
                 val uri = param.args[0] as? String ?: return@before
                 if (!uri.startsWith(LOCAL_TRACK_URI_PREFIX)) return@before
                 val track = bridge.localTrack(uri)
                 param.result = if (track == null) bridge.failedSingle(notFound()) else bridge.afterLookup(track) { lyrics ->
-                    val model = lyrics?.let { converter.invoke(null, codec.encode(it, track.durationMs)) }
-                    model ?: throw notFound()
+                    lyrics?.let { model.encode(it, track.durationMs) } ?: throw notFound()
                 }
             }
         }
     }
-    return true
+    return models.firstOrNull { it.codec.responseClass.name == LYRICS_V3 } ?: models.first()
+}
+
+internal class LocalSpotifyLyricsModel(val codec: SpotifyLyricsResponse, private val converter: Method) {
+    fun encode(lyrics: FoundLyrics, durationMs: Long?): Any =
+        checkNotNull(converter.invoke(null, codec.encode(lyrics, durationMs)))
 }
 
 private fun spotifyLyricsNotFound(loader: ClassLoader): () -> Throwable {
