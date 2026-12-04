@@ -36,24 +36,22 @@ internal class LyricSources(
     private val betterLyrics: Boolean,
     private val netEase: Boolean
 ) {
-    private data class Cached(val expiresAt: Long, val lyrics: FoundLyrics?)
+    data class Cached(val expiresAt: Long, val lyrics: FoundLyrics?)
     private val cache = LruCache<String, Cached>(64)
-    private val netEaseMatcher by lazy {
+    private val metadata by lazy {
         val simplify = runCatching { createTraditionalToSimplified() }.getOrNull()
-        NetEaseSongMatcher { value ->
+        LyricMetadata { value ->
             if (simplify == null) value else synchronized(simplify) { simplify(value) }
         }
     }
+    private val netEaseMatcher by lazy { NetEaseSongMatcher(metadata) }
+
+    fun cached(trackId: String): Cached? =
+        cache.get(trackId)?.takeIf { android.os.SystemClock.elapsedRealtime() < it.expiresAt }
 
     fun find(track: LyricTrack): FoundLyrics? {
-        val now = android.os.SystemClock.elapsedRealtime()
-        cache.get(track.id)?.takeIf { now < it.expiresAt }?.let { return it.lyrics }
-        val found = if (betterLyrics) runCatching { fromBetterLyrics(track) }.getOrNull() else null
-        val result = found ?: if (netEase) {
-            runCatching { fromNetEase(track) }.onFailure {
-                Log.w(TAG, "NetEase lookup failed (${it.javaClass.simpleName})")
-            }.getOrNull()
-        } else null
+        cached(track.id)?.let { return it.lyrics }
+        val result = findUncached(track)
         val completed = android.os.SystemClock.elapsedRealtime()
         return synchronized(cache) {
             val alreadyFound = cache.get(track.id)?.takeIf { completed < it.expiresAt }?.lyrics
@@ -63,6 +61,30 @@ internal class LyricSources(
             result
         }
     }
+
+    private fun findUncached(track: LyricTrack): FoundLyrics? {
+        val artist = metadata.deduplicateArtistCredit(track.artist)
+        val titles = listOfNotNull(track.title, titleWithoutSuffix(track.title))
+        var previousSongs = emptyList<JSONObject>()
+        val attemptedSongs = mutableSetOf<Long>()
+        for ((index, title) in titles.withIndex()) {
+            val queryTrack = track.copy(title = title, artist = artist)
+            if (betterLyrics) runCatching { fromBetterLyrics(queryTrack) }.getOrNull()?.let { return it }
+            if (!netEase) continue
+
+            val songs = netEaseLookup { searchNetEase(queryTrack) }.orEmpty()
+            // The original query can rank a decorated title higher in NetEase's search.
+            netEaseLookup { fromNetEase(queryTrack, songs + previousSongs, index > 0, attemptedSongs) }
+                ?.let { return it }
+            previousSongs = songs
+        }
+        return null
+    }
+
+    private inline fun <T> netEaseLookup(lookup: () -> T): T? =
+        runCatching(lookup).onFailure {
+            Log.w(TAG, "NetEase lookup failed (${it.javaClass.simpleName})")
+        }.getOrNull()
 
     private fun fromBetterLyrics(track: LyricTrack): FoundLyrics? {
         val uri = Uri.parse("https://api.betterlyrics.org/getLyrics").buildUpon()
@@ -75,24 +97,30 @@ internal class LyricSources(
         return if (lines.isEmpty()) null else FoundLyrics("better-lyrics", "Better Lyrics", lines)
     }
 
-    private fun fromNetEase(track: LyricTrack): FoundLyrics? {
+    private fun searchNetEase(track: LyricTrack): List<JSONObject> {
         val query = Uri.parse("https://music.163.com/api/cloudsearch/pc").buildUpon()
             .appendQueryParameter("s", "${track.title} ${track.artist}")
             .appendQueryParameter("type", "1")
             .appendQueryParameter("limit", "8")
             .build()
-        val songs = getJson(query)?.optJSONObject("result")?.optJSONArray("songs") ?: return null
-        val candidates = netEaseMatcher.rank(songs, track)
+        val songs = getJson(query)?.optJSONObject("result")?.optJSONArray("songs") ?: return emptyList()
+        return (0 until songs.length()).mapNotNull(songs::optJSONObject)
+    }
+
+    private fun fromNetEase(
+        track: LyricTrack, songs: List<JSONObject>, retry: Boolean, attemptedSongs: MutableSet<Long>
+    ): FoundLyrics? {
+        val candidates = netEaseMatcher.rank(songs, track, retry)
         if (candidates.isEmpty()) {
             Log.d(TAG, "NetEase search returned no matching recording")
         }
-        for (songId in candidates.take(2)) {
+        for (songId in candidates.asSequence().filter(attemptedSongs::add).take(2)) {
             val lyrics = Uri.parse("https://music.163.com/api/song/lyric/v1").buildUpon()
                 .appendQueryParameter("id", songId.toString())
                 .appendQueryParameter("lv", "0")
                 .appendQueryParameter("tv", "0")
                 .build()
-            val response = getJson(lyrics) ?: return null
+            val response = netEaseLookup { getJson(lyrics) } ?: continue
             val lines = parseLrc(response.optJSONObject("lrc")?.optString("lyric").orEmpty())
             if (lines.isNotEmpty()) {
                 val translatedLines = parseLrc(response.optJSONObject("tlyric")?.optString("lyric").orEmpty())

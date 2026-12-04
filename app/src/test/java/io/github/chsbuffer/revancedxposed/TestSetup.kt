@@ -53,7 +53,8 @@ object TestSetup {
             EnumSet.of(AppAttribute.VERSION_NAME),
             JadxSecurity(JadxSecurityFlag.none())
         )
-        return AppVersion(manifest.parse().versionName)
+        val versionName = checkNotNull(manifest.parse().versionName) { "Test APK has no version name" }
+        return AppVersion(versionName)
     }
 
     fun setupForApk(apkPath: String) {
