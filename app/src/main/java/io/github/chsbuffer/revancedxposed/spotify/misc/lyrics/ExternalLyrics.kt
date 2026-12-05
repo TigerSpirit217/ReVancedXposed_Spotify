@@ -145,7 +145,7 @@ internal class ExternalLyricsBridge(loader: ClassLoader, sources: LyricSources) 
     fun afterLookup(track: LyricTrack, result: (FoundLyrics?) -> Any): Any {
         val subscribe = singleCallback(onSubscribe, "subscribe") { callback ->
             if (isDisposed.invoke(callback) != true) {
-                lookup.find(track).whenComplete { lyrics, _ ->
+                lookup.find(track) { isDisposed.invoke(callback) != true }.whenComplete { lyrics, _ ->
                     if (isDisposed.invoke(callback) == true) return@whenComplete
                     runCatching { result(lyrics) }.fold(
                         onSuccess = { onSuccess.invoke(callback, it) },

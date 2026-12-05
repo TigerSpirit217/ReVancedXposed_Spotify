@@ -9,28 +9,44 @@ internal class LyricLookup(
     private val cached: (String) -> LyricSources.Cached?,
     private val fetch: (LyricTrack) -> FoundLyrics?
 ) {
-    private val pending = mutableMapOf<String, CompletableFuture<FoundLyrics?>>()
+    private class Pending {
+        val result = CompletableFuture<FoundLyrics?>()
+        val observers = mutableListOf<() -> Boolean>()
+    }
 
-    fun find(track: LyricTrack): CompletableFuture<FoundLyrics?> {
-        val result = synchronized(pending) {
+    private val pending = mutableMapOf<String, Pending>()
+
+    fun find(track: LyricTrack, isObserved: () -> Boolean = { true }): CompletableFuture<FoundLyrics?> {
+        val request = synchronized(pending) {
             cached(track.id)?.let { return CompletableFuture.completedFuture(it.lyrics) }
-            pending[track.id]?.let { return it }
-            CompletableFuture<FoundLyrics?>().also { pending[track.id] = it }
+            pending[track.id]?.let {
+                it.observers.add(isObserved)
+                return it.result
+            }
+            Pending().also {
+                it.observers.add(isObserved)
+                pending[track.id] = it
+            }
         }
         try {
             executor.execute {
                 try {
-                    result.complete(fetch(track))
+                    val observed = synchronized(pending) {
+                        request.observers.any { it() }.also {
+                            if (!it) pending.remove(track.id)
+                        }
+                    }
+                    request.result.complete(if (observed) fetch(track) else null)
                 } catch (failure: Throwable) {
-                    result.completeExceptionally(failure)
+                    request.result.completeExceptionally(failure)
                 } finally {
-                    synchronized(pending) { pending.remove(track.id) }
+                    synchronized(pending) { pending.remove(track.id, request) }
                 }
             }
         } catch (failure: RejectedExecutionException) {
-            synchronized(pending) { pending.remove(track.id) }
-            result.completeExceptionally(failure)
+            synchronized(pending) { pending.remove(track.id, request) }
+            request.result.completeExceptionally(failure)
         }
-        return result
+        return request.result
     }
 }

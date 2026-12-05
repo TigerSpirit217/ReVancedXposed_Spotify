@@ -54,6 +54,37 @@ class LyricLookupTest {
     }
 
     @Test
+    fun skipsQueuedLookupWhenAllSubscribersHaveLeft() {
+        var active = true
+        var fetches = 0
+        val lookup = LyricLookup(executor, { null }) {
+            fetches++
+            lyrics
+        }
+        val skipped = lookup.find(first) { active }
+        active = false
+        jobs.removeFirst().run()
+        assertEquals(0, fetches)
+        assertNull(skipped.join())
+
+        val reopened = lookup.find(first)
+        jobs.removeFirst().run()
+        assertEquals(1, fetches)
+        assertSame(lyrics, reopened.join())
+    }
+
+    @Test
+    fun keepsSharedLookupWhenOnlyOneSubscriberHasLeft() {
+        val lookup = LyricLookup(executor, { null }) { lyrics }
+        val closed = lookup.find(first) { false }
+        val open = lookup.find(first)
+
+        assertSame(closed, open)
+        jobs.removeFirst().run()
+        assertSame(lyrics, open.join())
+    }
+
+    @Test
     fun rejectedAndFailedLookupsAllowRetry() {
         var attempts = 0
         val rejectingExecutor = Executor { task ->

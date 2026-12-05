@@ -5,9 +5,11 @@ import android.util.Log
 import android.util.LruCache
 import android.util.Xml
 import io.github.chsbuffer.revancedxposed.spotify.createTraditionalToSimplified
+import org.json.JSONException
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URI
@@ -68,40 +70,48 @@ internal class LyricSources(
         val titles = listOfNotNull(track.title, titleWithoutSuffix(track.title))
         var previousSongs = emptyList<JSONObject>()
         val attemptedSongs = mutableSetOf<Long>()
+        var tryBetterLyrics = betterLyrics
+        var tryNetEase = netEase
         for ((index, title) in titles.withIndex()) {
             val queryTrack = track.copy(title = title, artist = artist)
-            if (betterLyrics) {
-                runCatching {
+            if (tryBetterLyrics) {
+                providerLookup("Better Lyrics", onUnavailable = { tryBetterLyrics = false }) {
                     fromBetterLyrics(queryTrack) ?: metadata.simplifiedQuery(queryTrack)?.let(::fromBetterLyrics)
-                }.getOrNull()?.let { return it }
+                }?.let { return it }
             }
-            if (!netEase) continue
+            if (tryNetEase) {
+                providerLookup("NetEase", onUnavailable = { tryNetEase = false }) {
+                    val attemptsBefore = attemptedSongs.size
+                    if (index > 0) {
+                        // NetEase can return the clean title for the original query, even if it had a suffix.
+                        val existing = netEaseMatcher.rank(previousSongs, queryTrack, retry = false)
+                            .firstOrNull(attemptedSongs::add)
+                        existing?.let(::fetchNetEaseLyrics)?.let { return@providerLookup it }
+                    }
 
-            val attemptsBefore = attemptedSongs.size
-            if (index > 0) {
-                // NetEase can return the clean title for the original query, even if it had a suffix.
-                val existing = netEaseLookup { netEaseMatcher.rank(previousSongs, queryTrack, retry = false) }
-                    ?.firstOrNull(attemptedSongs::add)
-                existing?.let(::fetchNetEaseLyrics)?.let { return it }
+                    val songs = searchNetEase(queryTrack)
+                    // The original query can rank a decorated title higher in NetEase's search.
+                    val candidates = netEaseMatcher.rank(songs + previousSongs, queryTrack, retry = index > 0)
+                    previousSongs = songs
+                    if (candidates.isEmpty()) Log.d(TAG, "NetEase search returned no matching recording")
+                    val remainingAttempts = NETEASE_LYRIC_ATTEMPTS - (attemptedSongs.size - attemptsBefore)
+                    candidates.asSequence().filter(attemptedSongs::add).take(remainingAttempts)
+                        .firstNotNullOfOrNull(::fetchNetEaseLyrics)
+                }?.let { return it }
             }
-
-            val songs = netEaseLookup { searchNetEase(queryTrack) }.orEmpty()
-            // The original query can rank a decorated title higher in NetEase's search.
-            val candidates = netEaseLookup { netEaseMatcher.rank(songs + previousSongs, queryTrack, retry = index > 0) }
-                .orEmpty()
-            if (candidates.isEmpty()) Log.d(TAG, "NetEase search returned no matching recording")
-            val remainingAttempts = NETEASE_LYRIC_ATTEMPTS - (attemptedSongs.size - attemptsBefore)
-            candidates.asSequence().filter(attemptedSongs::add).take(remainingAttempts)
-                .firstNotNullOfOrNull(::fetchNetEaseLyrics)?.let { return it }
-            previousSongs = songs
+            if (!tryBetterLyrics && !tryNetEase) break
         }
         return null
     }
 
-    private inline fun <T> netEaseLookup(lookup: () -> T): T? =
-        runCatching(lookup).onFailure {
-            Log.w(TAG, "NetEase lookup failed (${it.javaClass.simpleName})")
-        }.getOrNull()
+    private inline fun <T> providerLookup(provider: String, onUnavailable: () -> Unit, lookup: () -> T): T? =
+        try {
+            lookup()
+        } catch (failure: Exception) {
+            if (failure is IOException) onUnavailable()
+            Log.w(TAG, "$provider lookup failed (${failure.javaClass.simpleName})")
+            null
+        }
 
     private fun fromBetterLyrics(track: LyricTrack): FoundLyrics? {
         val uri = Uri.parse("https://api.betterlyrics.org/getLyrics").buildUpon()
@@ -124,18 +134,18 @@ internal class LyricSources(
         return (0 until songs.length()).mapNotNull(songs::optJSONObject)
     }
 
-    private fun fetchNetEaseLyrics(songId: Long): FoundLyrics? = netEaseLookup {
+    private fun fetchNetEaseLyrics(songId: Long): FoundLyrics? {
         val uri = Uri.parse("https://music.163.com/api/song/lyric/v1").buildUpon()
             .appendQueryParameter("id", songId.toString())
             .appendQueryParameter("lv", "0")
             .appendQueryParameter("tv", "0")
             .build()
-        val response = getJson(uri) ?: return@netEaseLookup null
+        val response = getJson(uri) ?: return null
         val lines = parseLrc(response.optJSONObject("lrc")?.optString("lyric").orEmpty())
-        if (lines.isEmpty()) return@netEaseLookup null
+        if (lines.isEmpty()) return null
         val translatedLines = parseLrc(response.optJSONObject("tlyric")?.optString("lyric").orEmpty())
         val translation = netEaseChineseTranslation(lines, translatedLines)
-        FoundLyrics("netease", "NetEase Cloud Music", lines, translation)
+        return FoundLyrics("netease", "NetEase Cloud Music", lines, translation)
     }
 
     private fun getJson(uri: Uri): JSONObject? {
@@ -147,8 +157,14 @@ internal class LyricSources(
             connection.setRequestProperty("Accept", "application/json")
             connection.setRequestProperty("User-Agent", "ReVancedXposedSpotify")
             val status = connection.responseCode
+            val isNetEase = uri.host == "music.163.com"
+            // Better Lyrics can answer a different query from cache in these two cases.
+            val limited = status == 429 && connection.getHeaderField("X-RateLimit-Type") != "cached"
+            if (limited || status in 500..599 && (isNetEase || status != 503)) {
+                throw IOException("HTTP $status")
+            }
             if (status != HttpURLConnection.HTTP_OK) {
-                if (uri.host == "music.163.com") Log.w(TAG, "NetEase ${uri.path} returned HTTP $status")
+                if (isNetEase) Log.w(TAG, "NetEase ${uri.path} returned HTTP $status")
                 return null
             }
 
@@ -161,9 +177,15 @@ internal class LyricSources(
                     if (output.size() + count > 512 * 1024) return null
                     output.write(buffer, 0, count)
                 }
-                val response = JSONObject(output.toString(Charsets.UTF_8.name()))
+                val response = try {
+                    JSONObject(output.toString(Charsets.UTF_8.name()))
+                } catch (_: JSONException) {
+                    Log.w(TAG, "Lyrics response was not valid JSON")
+                    return null
+                }
                 val code = response.optInt("code", HttpURLConnection.HTTP_OK)
-                if (uri.host == "music.163.com" && code != HttpURLConnection.HTTP_OK) {
+                if (isNetEase && code != HttpURLConnection.HTTP_OK) {
+                    if (code == 429 || code in 500..599) throw IOException("NetEase code $code")
                     Log.w(TAG, "NetEase ${uri.path} returned code $code")
                     return null
                 }
